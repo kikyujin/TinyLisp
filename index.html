@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Tiny Lisp REPL</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  :root {
+    --bg: #0a0e14;
+    --fg: #b3b1ad;
+    --prompt: #73d0ff;
+    --result: #c2d94c;
+    --error: #ff3333;
+    --info: #626a73;
+    --side: #d4bfff;
+    --border: #1d2433;
+    --input-fg: #e6e1cf;
+    --btn-bg: #1d2433;
+    --font: 'SF Mono', 'Fira Code', 'JetBrains Mono', Consolas, 'Courier New', monospace;
+  }
+  html, body { height: 100%; background: var(--bg); color: var(--fg); font-family: var(--font); font-size: 13px; line-height: 1.6; }
+  body { display: flex; flex-direction: column; overflow: hidden; }
+
+  #header {
+    padding: 12px 16px 8px;
+    border-bottom: 1px solid var(--border);
+    display: flex; justify-content: space-between; align-items: center;
+    color: var(--info); font-size: 11px; letter-spacing: 0.08em;
+  }
+  #output {
+    flex: 1; overflow-y: auto; padding: 12px 16px;
+    scrollbar-width: thin; scrollbar-color: var(--border) transparent;
+  }
+  #output::-webkit-scrollbar { width: 6px; }
+  #output::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+
+  .line { white-space: pre-wrap; word-break: break-all; }
+  .line-input { color: var(--prompt); }
+  .line-result { color: var(--result); }
+  .line-error { color: var(--error); }
+  .line-info { color: var(--info); }
+  .line-side { color: var(--side); }
+  .prompt-mark { color: var(--info); user-select: none; }
+
+  #examples {
+    padding: 4px 16px 6px;
+    border-top: 1px solid var(--border);
+    display: flex; gap: 6px; flex-wrap: wrap; align-items: center;
+  }
+  #examples span { color: var(--info); font-size: 10px; margin-right: 4px; }
+  #examples button {
+    background: var(--btn-bg); color: var(--prompt);
+    border: none; border-radius: 3px; padding: 2px 8px;
+    font-size: 11px; font-family: var(--font); cursor: pointer;
+  }
+  #examples button:hover { background: #2d3748; }
+
+  #input-row {
+    padding: 8px 16px 12px;
+    border-top: 1px solid var(--border);
+    display: flex; align-items: center; gap: 8px;
+  }
+  #input-row .caret { color: var(--prompt); font-weight: bold; user-select: none; }
+  #input-row input {
+    flex: 1; background: transparent; border: none; outline: none;
+    color: var(--input-fg); font-family: var(--font); font-size: 13px;
+    caret-color: var(--prompt);
+  }
+  #input-row input::placeholder { color: var(--info); }
+
+  @media (max-width: 600px) {
+    #header, #output, #examples, #input-row { padding-left: 10px; padding-right: 10px; }
+    body { font-size: 12px; }
+  }
+</style>
+</head>
+<body>
+
+<div id="header">
+  <span>TINY LISP REPL</span>
+  <span id="status">JS • ready</span>
+</div>
+
+<div id="output"></div>
+
+<div id="examples">
+  <span>try:</span>
+</div>
+
+<div id="input-row">
+  <span class="caret">›</span>
+  <input id="repl-input" type="text" placeholder="(+ 2 3)" autofocus spellcheck="false" autocomplete="off">
+</div>
+
+<script>
+// === Tiny Lisp Engine ===
+
+function tokenize(s) {
+  return s.replace(/'/g, " ' ").replace(/\(/g, ' ( ').replace(/\)/g, ' ) ').split(/\s+/).filter(t => t);
+}
+
+function parse(tokens) {
+  if (tokens.length === 0) throw new Error('unexpected EOF');
+  const t = tokens.shift();
+  if (t === "'") return ['quote', parse(tokens)];
+  if (t === '(') {
+    const L = [];
+    while (tokens[0] !== ')') {
+      if (tokens.length === 0) throw new Error('missing )');
+      L.push(parse(tokens));
+    }
+    tokens.shift();
+    return L;
+  }
+  if (t === ')') throw new Error('unexpected )');
+  if (/^-?\d+$/.test(t)) return parseInt(t, 10);
+  const n = parseFloat(t);
+  if (!isNaN(n)) return n;
+  return t;
+}
+
+function format(v) {
+  if (v === undefined || v === null) return null;
+  if (typeof v === 'function') return v._isLambda ? '#<lambda>' : '#<builtin>';
+  if (typeof v === 'boolean') return v ? '#t' : '#f';
+  if (Array.isArray(v)) return '(' + v.map(format).join(' ') + ')';
+  return String(v);
+}
+
+// side-effect output buffer
+let outputBuf = [];
+
+const globalEnv = {
+  '+': (a, b) => a + b,  '-': (a, b) => a - b,
+  '*': (a, b) => a * b,  '/': (a, b) => a / b,
+  '<': (a, b) => a < b,  '>': (a, b) => a > b,
+  '=': (a, b) => a === b,
+  'mod': (a, b) => a % b, 'not': a => !a,
+  'car': x => x[0], 'cdr': x => x.slice(1),
+  'cons': (a, d) => [a, ...d],
+  'null?': x => Array.isArray(x) && x.length === 0,
+  'list': (...a) => [...a],
+  'display': x => { outputBuf.push(typeof x === 'boolean' ? (x ? '#t' : '#f') : String(x)); },
+  'newline': () => { outputBuf.push('\n'); },
+};
+
+function ev(x, e) {
+  if (typeof x === 'string') {
+    if (!(x in e)) throw new Error('undefined: ' + x);
+    return e[x];
+  }
+  if (!Array.isArray(x)) return x;
+  if (x.length === 0) throw new Error('empty application');
+
+  if (x[0] === 'quote')  return x[1];
+  if (x[0] === 'if')     return ev(ev(x[1], e) ? x[2] : x[3], e);
+  if (x[0] === 'define') { e[x[1]] = ev(x[2], e); return undefined; }
+  if (x[0] === 'lambda') {
+    const params = x[1], body = x[2], closure = e;
+    const fn = function(...args) {
+      const ne = Object.assign({}, closure);
+      for (let i = 0; i < params.length; i++) ne[params[i]] = args[i];
+      return ev(body, ne);
+    };
+    fn._isLambda = true;
+    return fn;
+  }
+  if (x[0] === 'begin') {
+    let r;
+    for (let i = 1; i < x.length; i++) r = ev(x[i], e);
+    return r;
+  }
+  const f = ev(x[0], e);
+  if (typeof f !== 'function') throw new Error('not a function: ' + format(f));
+  const args = [];
+  for (let i = 1; i < x.length; i++) args.push(ev(x[i], e));
+  return f.apply(null, args);
+}
+
+// === REPL UI ===
+
+const outputEl  = document.getElementById('output');
+const inputEl   = document.getElementById('repl-input');
+const examplesEl = document.getElementById('examples');
+
+const cmdHistory = [];
+let histIdx = -1;
+let tempInput = '';
+
+function addLine(text, cls) {
+  const div = document.createElement('div');
+  div.className = 'line ' + cls;
+  if (cls === 'line-input') {
+    div.innerHTML = '<span class="prompt-mark">› </span>' + escapeHtml(text);
+  } else {
+    div.textContent = text;
+  }
+  outputEl.appendChild(div);
+  outputEl.scrollTop = outputEl.scrollHeight;
+}
+
+function escapeHtml(s) {
+  return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+function runLine(raw) {
+  const line = raw.trim();
+  if (!line || line.startsWith(';')) return;
+
+  addLine(line, 'line-input');
+
+  try {
+    outputBuf = [];
+    const result = ev(parse(tokenize(line)), globalEnv);
+
+    if (outputBuf.length > 0) {
+      addLine(outputBuf.join(''), 'line-side');
+    }
+    const formatted = format(result);
+    if (formatted !== null) {
+      addLine(formatted, 'line-result');
+    }
+  } catch (e) {
+    addLine('error: ' + e.message, 'line-error');
+  }
+
+  // push to command history
+  if (cmdHistory[0] !== line) cmdHistory.unshift(line);
+  histIdx = -1;
+  tempInput = '';
+}
+
+// key handling
+inputEl.addEventListener('keydown', function(e) {
+  if (e.key === 'Enter') {
+    runLine(inputEl.value);
+    inputEl.value = '';
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault();
+    if (histIdx === -1) tempInput = inputEl.value;
+    if (histIdx < cmdHistory.length - 1) {
+      histIdx++;
+      inputEl.value = cmdHistory[histIdx];
+    }
+  } else if (e.key === 'ArrowDown') {
+    e.preventDefault();
+    if (histIdx > 0) {
+      histIdx--;
+      inputEl.value = cmdHistory[histIdx];
+    } else if (histIdx === 0) {
+      histIdx = -1;
+      inputEl.value = tempInput;
+    }
+  }
+});
+
+// click anywhere to focus input
+document.body.addEventListener('click', function() { inputEl.focus(); });
+
+// example buttons
+const EXAMPLES = [
+  '(+ 2 3)',
+  '(* 6 7)',
+  '(lambda (x) (+ x 1))',
+  '(define add1 (lambda (x) (+ x 1)))',
+  '(add1 5)',
+  '(+ 1 (add1 6))',
+  '(define pi 3.14)',
+  'pi',
+];
+
+EXAMPLES.slice(0, 4).forEach(function(ex) {
+  const btn = document.createElement('button');
+  btn.textContent = ex;
+  btn.addEventListener('click', function(e) {
+    e.stopPropagation();
+    runLine(ex);
+  });
+  examplesEl.appendChild(btn);
+});
+
+// welcome
+addLine('Tiny Lisp — ブラウザ版', 'line-info');
+addLine('式を入力して Enter。これは計算機です。', 'line-info');
+
+inputEl.focus();
+</script>
+</body>
+</html>
